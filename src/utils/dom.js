@@ -352,6 +352,14 @@ export function needsPageBreak(node, previousSignificantNode) {
 	return currentNodePage !== previousSignificantNodePage;
 }
 
+// Minnel: text without a trailing hyphen glyph (see indexOfTextNode).
+export function withoutHyphen(text, hyphen) {
+	if (hyphen && text.length > hyphen.length && text.endsWith(hyphen)) {
+		return text.slice(0, text.length - hyphen.length);
+	}
+	return text;
+}
+
 export function *words(node) {
 	let currentText = node.nodeValue;
 	let max = currentText.length;
@@ -586,11 +594,13 @@ export function hasTextContent(node) {
 	return false;
 }
 
-export function indexOfTextNode(node, parent) {
+// Minnel: `hyphen` from 0.5.0-beta.2: the glyph Layout adds where a page breaks
+// inside a word; a rendered node ending with it is matched without it.
+export function indexOfTextNode(node, parent, hyphen) {
 	if (!isText(node)) {
 		return -1;
 	}
-	let nodeTextContent = node.textContent;
+	let nodeTextContent = withoutHyphen(node.textContent, hyphen); // Minnel
 	let child;
 	let index = -1;
 	for (var i = 0; i < parent.childNodes.length; i++) {

@@ -21,6 +21,7 @@ import {
 	rebuildAncestors,
 	validNode,
 	walk,
+	withoutHyphen, // Minnel
 	words
 } from "../utils/dom.js";
 import BreakToken from "./breaktoken.js";
@@ -29,6 +30,23 @@ import EventEmitter from "event-emitter";
 import Hook from "../utils/hook.js";
 
 const MAX_CHARS_PER_BREAK = 1500;
+
+// Minnel: true when any of a range's boxes starts past the area's right edge
+// (`end`, the next column) or bottom (`vEnd`). A letter that starts a line
+// after a hyphenation point the browser chose (CSS `hyphens: auto`) also
+// returns the generated hyphen's box at the end of the line before, so the
+// union rectangle (getBoundingClientRect) looks as if the letter were still on
+// this page. See textBreak.
+function hasBoxBeyond(range, end, vEnd) {
+	let rects = range.getClientRects();
+	for (let i = 0; i < rects.length; i++) {
+		let rect = rects[i];
+		if ((rect.width > 0 || rect.height > 0) && (Math.floor(rect.left) >= end || Math.floor(rect.top) >= vEnd)) {
+			return true;
+		}
+	}
+	return false;
+}
 
 /**
  * Layout
@@ -437,7 +455,8 @@ class Layout {
 				}
 
 				parent = findElement(renderedNode, source);
-				index = indexOfTextNode(temp, parent);
+				// Minnel: from 0.5.0-beta.2, pass the hyphen glyph (see below).
+				index = indexOfTextNode(temp, parent, this.settings.hyphenGlyph || "\u2011");
 				// No seperatation for the first textNode of an element
 				if(index === 0) {
 					node = parent;
@@ -455,7 +474,9 @@ class Layout {
 			}
 
 			parent = findElement(renderedNode, source);
-			index = indexOfTextNode(container, parent);
+			// Minnel: from 0.5.0-beta.2, pass the hyphen glyph, so a text node that already
+			// ends with the hyphen added at an earlier break still matches its source.
+			index = indexOfTextNode(container, parent, this.settings.hyphenGlyph || "\u2011");
 
 			if (index === -1) {
 				return;
@@ -463,7 +484,8 @@ class Layout {
 
 			node = child(parent, index);
 
-			offset += node.textContent.indexOf(container.textContent);
+			// Minnel: the same for the offset: match the rendered text without that hyphen.
+			offset += node.textContent.indexOf(withoutHyphen(container.textContent, this.settings.hyphenGlyph || "\u2011"));
 		}
 
 		if (!node) {
@@ -510,7 +532,8 @@ class Layout {
 			}
 
 			if (breakToken && breakToken.node && extract) {
-				let removed = this.removeOverflow(overflow, breakLetter);
+				// Minnel: pass rendered and bounds, so removeOverflow can check the hyphen it adds.
+				let removed = this.removeOverflow(overflow, breakLetter, rendered, bounds);
 				this.hooks && this.hooks.afterOverflowRemoved.trigger(removed, rendered, this);
 			}
 
@@ -775,7 +798,12 @@ class Layout {
 					left = Math.floor(pos.left);
 					top = Math.floor(pos.top);
 
-					if (left >= end || top >= vEnd) {
+					// Minnel: check each of the letter's boxes, not only their union. Upstream
+					// broke one letter after the browser's hyphenation point, so the part of the
+					// word kept on this page, plus the hyphen added below, no longer fit its line
+					// and pushed a line into the overflow column, where it never prints
+					// (upstream pagedjs GitHub #87, GitLab #266).
+					if (left >= end || top >= vEnd || hasBoxBeyond(letter, end, vEnd)) {
 						offset = letter.startOffset;
 						done = true;
 
@@ -789,11 +817,23 @@ class Layout {
 		return offset;
 	}
 
-	removeOverflow(overflow, breakLetter) {
+	removeOverflow(overflow, breakLetter, rendered, bounds = this.bounds) {
 		let {startContainer} = overflow;
 		let extracted = overflow.extractContents();
 
-		this.hyphenateAtBreak(startContainer, breakLetter);
+		// Minnel: if the page fitted before the hyphen was added and doesn't after
+		// (the hyphen is wider than the room left on the line), take the hyphen
+		// back: a missing hyphen is a blemish, a line pushed off the page is lost text.
+		let fitted = rendered ? !this.hasOverflow(rendered, bounds) : false;
+		let hadHyphenClass = isText(startContainer) && startContainer.parentNode.classList.contains("pagedjs_hyphen");
+		let hyphenated = this.hyphenateAtBreak(startContainer, breakLetter);
+		if (hyphenated && fitted && this.hasOverflow(rendered, bounds)) {
+			let glyph = this.settings.hyphenGlyph || "\u2011";
+			startContainer.textContent = startContainer.textContent.slice(0, -glyph.length);
+			if (!hadHyphenClass) {
+				startContainer.parentNode.classList.remove("pagedjs_hyphen");
+			}
+		}
 
 		return extracted;
 	}
@@ -806,12 +846,16 @@ class Layout {
 			// Add a hyphen if previous character is a letter or soft hyphen
 			if (
 				(breakLetter && /^\w|\u00AD$/.test(prevLetter) && /^\w|\u00AD$/.test(breakLetter)) ||
-				(!breakLetter && /^\w|\u00AD$/.test(prevLetter))
+				// Minnel: from 0.5.0-beta.2, no hyphen on an empty text node (`prevLetter &&`).
+				(!breakLetter && prevLetter && /^\w|\u00AD$/.test(prevLetter))
 			) {
 				startContainer.parentNode.classList.add("pagedjs_hyphen");
 				startContainer.textContent += this.settings.hyphenGlyph || "\u2011";
+				// Minnel: say whether a hyphen was added (removeOverflow may take it back).
+				return true;
 			}
 		}
+		return false;
 	}
 
 	equalTokens(a, b) {
